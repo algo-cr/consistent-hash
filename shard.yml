@@ -1,0 +1,13 @@
+name: consistent-hash
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  High-throughput, zero-dependency consistent hash ring for Crystal using
+  MurmurHash64A, weighted virtual nodes, lock-free immutable snapshots,
+  and a 10-bit radix lookup index.
+
+crystal: '>= 1.22.0'
+license: MIT
