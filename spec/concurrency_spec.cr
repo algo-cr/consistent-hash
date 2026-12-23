@@ -99,12 +99,15 @@ describe "ConsistentHash::Ring concurrency" do
 
       stop = Atomic(Bool).new(false)
       errors = Channel(Exception).new(64)
-      done = Channel(Nil).new(32)
+      readers_ready = Channel(Nil).new(32)
+      reader_done = Channel(Nil).new(32)
+      writer_done = Channel(Nil).new(1)
       read_ops = Atomic(Int64).new(0_i64)
 
       reader_threads = 3
       reader_threads.times do |r|
         ctx.spawn do
+          signaled_ready = false
           begin
             local_ops = 0_i64
             until stop.get(:acquire)
@@ -118,15 +121,23 @@ describe "ConsistentHash::Ring concurrency" do
               end
 
               local_ops += 1
+              unless signaled_ready
+                signaled_ready = true
+                readers_ready.send(nil)
+              end
             end
             read_ops.add(local_ops, :relaxed)
           rescue ex
             errors.send(ex)
           ensure
-            done.send(nil)
+            readers_ready.send(nil) unless signaled_ready
+            reader_done.send(nil)
           end
         end
       end
+
+      # Wait until every parallel reader has executed at least one lookup before mutating
+      reader_threads.times { readers_ready.receive }
 
       ctx.spawn do
         begin
@@ -141,14 +152,14 @@ describe "ConsistentHash::Ring concurrency" do
         rescue ex
           errors.send(ex)
         ensure
-          done.send(nil)
+          writer_done.send(nil)
         end
       end
 
       # Wait for writer, then stop parallel readers
-      done.receive
+      writer_done.receive
       stop.set(true, :release)
-      reader_threads.times { done.receive }
+      reader_threads.times { reader_done.receive }
 
       select
       when ex = errors.receive
