@@ -13,10 +13,6 @@ module ConsistentHash
   class Ring
     DEFAULT_VNODES = 64
 
-    private RADIX_BITS  = 10
-    private RADIX_SIZE  = 1 << RADIX_BITS # 1024 buckets (~4 KB, fits in L1 cache)
-    private RADIX_SHIFT = 64 - RADIX_BITS
-
     # Single virtual-node entry on the sorted 64-bit hash ring.
     struct RingEntry
       include Comparable(RingEntry)
@@ -35,65 +31,69 @@ module ConsistentHash
     end
 
     # Immutable read-only ring snapshot published atomically for lock-free lookups.
-    # Parallel arrays (`hashes` and `nodes`) maximize cache density during search,
-    # and `buckets` narrows binary search to ~ring_size/1024 entries.
+    # Inline `Slice` buffers avoid `Array` pointer chasing, and an adaptive radix
+    # directory narrows binary search to ~1..4 entries per bucket.
     private class RingSnapshot
-      getter hashes : Array(UInt64)
-      getter nodes : Array(String)
+      getter hashes : Slice(UInt64)
+      getter nodes : Slice(String)
       getter node_count : Int32
-      @buckets : StaticArray(Int32, 1025)
+      @buckets : Slice(Int32)
+      @radix_shift : Int32
 
-      EMPTY = RingSnapshot.new([] of RingEntry, 0)
+      EMPTY = RingSnapshot.new
 
-      def initialize(ring : Array(RingEntry), @node_count : Int32)
-        len = ring.size
-        @hashes = Array(UInt64).new(len)
-        @nodes = Array(String).new(len)
-        ring.each do |entry|
-          @hashes << entry.hash
-          @nodes << entry.node_id
-        end
+      # Constructs an empty snapshot.
+      def initialize
+        @hashes = Slice(UInt64).empty
+        @nodes = Slice(String).empty
+        @buckets = Slice(Int32).empty
+        @node_count = 0
+        @radix_shift = 64
+      end
 
-        @buckets = StaticArray(Int32, 1025).new(len)
-        if len > 0
-          hashes_ptr = @hashes.to_unsafe
-          buckets_ptr = @buckets.to_unsafe
-          idx = 0
-          b = 0
-          while b < RADIX_SIZE
-            while idx < len && (hashes_ptr[idx] >> RADIX_SHIFT).to_i32 < b
-              idx += 1
-            end
-            buckets_ptr[b] = idx
-            b += 1
-          end
-          buckets_ptr[RADIX_SIZE] = len
+      # Constructs a snapshot directly from pre-built parallel slices and radix buckets.
+      def initialize(
+        @hashes : Slice(UInt64),
+        @nodes : Slice(String),
+        @buckets : Slice(Int32),
+        @radix_shift : Int32,
+        @node_count : Int32,
+      )
+      end
+
+      @[AlwaysInline]
+      def self.radix_bits_for(len : Int32) : Int32
+        if len <= 1024
+          10
+        elsif len <= 8192
+          12
         else
-          @buckets.to_slice.fill(0)
+          14
         end
       end
 
       @[AlwaysInline]
       def empty? : Bool
-        @hashes.empty?
+        @hashes.size == 0
       end
 
       @[AlwaysInline]
       def find_index(key_hash : UInt64) : Int32
         len = @hashes.size
         return -1 if len == 0
-        b = (key_hash >> RADIX_SHIFT).to_i32
+        b = (key_hash >> @radix_shift).to_i32!
         buckets_ptr = @buckets.to_unsafe
         lo = buckets_ptr[b]
         hi = buckets_ptr[b + 1]
-        ptr = @hashes.to_unsafe
-        while lo < hi
-          mid = (lo + hi) >> 1
-          if ptr[mid] < key_hash
-            lo = mid + 1
-          else
-            hi = mid
+        if lo < hi
+          ptr = @hashes.to_unsafe
+          size = hi - lo
+          while size > 1
+            half = size >> 1
+            lo += half if ptr[lo + half - 1] < key_hash
+            size -= half
           end
+          lo += 1 if ptr[lo] < key_hash
         end
         lo == len ? 0 : lo
       end
@@ -104,7 +104,6 @@ module ConsistentHash
 
     @lock : Sync::RWLock
     @nodes : Hash(String, Int32)
-    @ring : Array(RingEntry)
     @snapshot : Atomic(RingSnapshot)
 
     # Creates a new ring with optional initial unweighted nodes.
@@ -112,7 +111,6 @@ module ConsistentHash
       raise ArgumentError.new("vnodes must be positive, got #{@vnodes}") if @vnodes <= 0
       @lock = Sync::RWLock.new
       @nodes = Hash(String, Int32).new
-      @ring = [] of RingEntry
       @snapshot = Atomic(RingSnapshot).new(RingSnapshot::EMPTY)
       add_nodes(nodes)
     end
@@ -122,7 +120,6 @@ module ConsistentHash
       raise ArgumentError.new("vnodes must be positive, got #{@vnodes}") if @vnodes <= 0
       @lock = Sync::RWLock.new
       @nodes = Hash(String, Int32).new
-      @ring = [] of RingEntry
       @snapshot = Atomic(RingSnapshot).new(RingSnapshot::EMPTY)
       add_nodes(weighted_nodes)
     end
@@ -142,15 +139,8 @@ module ConsistentHash
       @lock.write do
         existing = @nodes[node_id]?
         return false if existing == weight
-
-        if existing
-          @ring.reject! { |entry| entry.node_id == node_id }
-        end
-
         @nodes[node_id] = weight
-        append_vnodes_locked(node_id, weight)
-        @ring.sort!
-        publish_snapshot_locked
+        rebuild_from_nodes_locked
         true
       end
     end
@@ -162,19 +152,11 @@ module ConsistentHash
       @lock.write do
         changed = false
         node_ids.each do |node_id|
-          existing = @nodes[node_id]?
-          next if existing == weight
-          if existing
-            @ring.reject! { |entry| entry.node_id == node_id }
-          end
+          next if @nodes[node_id]? == weight
           @nodes[node_id] = weight
-          append_vnodes_locked(node_id, weight)
           changed = true
         end
-        if changed
-          @ring.sort!
-          publish_snapshot_locked
-        end
+        rebuild_from_nodes_locked if changed
       end
     end
 
@@ -185,19 +167,11 @@ module ConsistentHash
       @lock.write do
         changed = false
         weighted_nodes.each do |node_id, weight|
-          existing = @nodes[node_id]?
-          next if existing == weight
-          if existing
-            @ring.reject! { |entry| entry.node_id == node_id }
-          end
+          next if @nodes[node_id]? == weight
           @nodes[node_id] = weight
-          append_vnodes_locked(node_id, weight)
           changed = true
         end
-        if changed
-          @ring.sort!
-          publish_snapshot_locked
-        end
+        rebuild_from_nodes_locked if changed
       end
     end
 
@@ -206,8 +180,55 @@ module ConsistentHash
     def remove_node(node_id : String) : Bool
       @lock.write do
         return false unless @nodes.delete(node_id)
-        @ring.reject! { |entry| entry.node_id == node_id }
-        publish_snapshot_locked
+        old_snap = @snapshot.get(:relaxed)
+        if @nodes.empty?
+          @snapshot.set(RingSnapshot::EMPTY, :release)
+          return true
+        end
+
+        old_hashes = old_snap.hashes.to_unsafe
+        old_nodes = old_snap.nodes.to_unsafe
+        old_len = old_snap.hashes.size
+        # Count remaining entries (exact via total weight * vnodes)
+        new_len = 0
+        @nodes.each_value { |w| new_len += w * @vnodes }
+
+        radix_bits = RingSnapshot.radix_bits_for(new_len)
+        radix_size = 1 << radix_bits
+        radix_shift = 64 - radix_bits
+
+        hashes = Slice(UInt64).new(Pointer(UInt64).malloc(new_len), new_len)
+        nodes = Slice(String).new(Pointer(String).malloc(new_len), new_len)
+        buckets = Slice(Int32).new(radix_size + 1, 0)
+        hashes_ptr = hashes.to_unsafe
+        nodes_ptr = nodes.to_unsafe
+        buckets_ptr = buckets.to_unsafe
+
+        out_idx = 0
+        i = 0
+        while i < old_len
+          nid = old_nodes[i]
+          unless nid == node_id
+            h = old_hashes[i]
+            hashes_ptr[out_idx] = h
+            nodes_ptr[out_idx] = nid
+            out_idx += 1
+          end
+          i += 1
+        end
+
+        idx = 0
+        b = 0
+        while b < radix_size
+          while idx < out_idx && (hashes_ptr[idx] >> radix_shift).to_i32! < b
+            idx += 1
+          end
+          buckets_ptr[b] = idx
+          b += 1
+        end
+        buckets_ptr[radix_size] = out_idx
+
+        @snapshot.set(RingSnapshot.new(hashes[0, out_idx], nodes[0, out_idx], buckets, radix_shift, @nodes.size), :release)
         true
       end
     end
@@ -216,24 +237,27 @@ module ConsistentHash
     # The new ring and radix index are constructed outside the write lock.
     def rebuild(node_ids : Enumerable(String), weight : Int32 = 1) : Nil
       validate_weight(weight)
-      new_nodes = Hash(String, Int32).new
-      new_ring = Array(RingEntry).new
       vnode_count = @vnodes * weight
 
-      node_ids.each do |node_id|
-        next if new_nodes.has_key?(node_id)
-        new_nodes[node_id] = weight
-        vnode_count.times do |i|
-          new_ring << RingEntry.new(vnode_hash(node_id, i), node_id)
+      if node_ids.is_a?(Indexable(String))
+        n = node_ids.size
+        new_nodes = Hash(String, Int32).new(initial_capacity: n)
+        node_ids.each do |node_id|
+          new_nodes[node_id] = weight
+        end
+      else
+        new_nodes = Hash(String, Int32).new
+        node_ids.each do |node_id|
+          new_nodes[node_id] = weight
         end
       end
 
-      new_ring.sort!
-      new_snap = new_ring.empty? ? RingSnapshot::EMPTY : RingSnapshot.new(new_ring, new_nodes.size)
+      total = new_nodes.size.to_i64 * vnode_count.to_i64
+      raise ArgumentError.new("total virtual node count exceeds Int32::MAX") if total > Int32::MAX
+      new_snap = build_snapshot_from_nodes(new_nodes, total.to_i32)
 
       @lock.write do
         @nodes = new_nodes
-        @ring = new_ring
         @snapshot.set(new_snap, :release)
       end
     end
@@ -248,23 +272,11 @@ module ConsistentHash
       end
       raise ArgumentError.new("total virtual node count exceeds Int32::MAX") if total_vnodes > Int32::MAX
 
-      new_nodes = Hash(String, Int32).new(initial_capacity: weighted_nodes.size)
-      new_ring = Array(RingEntry).new(total_vnodes.to_i32)
-
-      weighted_nodes.each do |node_id, weight|
-        new_nodes[node_id] = weight
-        vnode_count = @vnodes * weight
-        vnode_count.times do |i|
-          new_ring << RingEntry.new(vnode_hash(node_id, i), node_id)
-        end
-      end
-
-      new_ring.sort!
-      new_snap = new_ring.empty? ? RingSnapshot::EMPTY : RingSnapshot.new(new_ring, new_nodes.size)
+      new_nodes = weighted_nodes.dup
+      new_snap = build_snapshot_from_nodes(new_nodes, total_vnodes.to_i32)
 
       @lock.write do
         @nodes = new_nodes
-        @ring = new_ring
         @snapshot.set(new_snap, :release)
       end
     end
@@ -283,7 +295,6 @@ module ConsistentHash
     def clear : Nil
       @lock.write do
         @nodes.clear
-        @ring.clear
         @snapshot.set(RingSnapshot::EMPTY, :release)
       end
     end
@@ -357,48 +368,67 @@ module ConsistentHash
       return [] of String if snap.empty?
 
       target = count < snap.node_count ? count : snap.node_count
-      result = Array(String).new(target)
-
       start_idx = snap.find_index(key_hash)
       nodes_ptr = snap.nodes.to_unsafe
       ring_len = snap.nodes.size
 
-      if target <= 8
-        idx = start_idx
-        ring_len.times do
-          node_id = nodes_ptr[idx]
-          idx += 1
-          idx = 0 if idx == ring_len
-
-          dup = false
-          j = 0
-          while j < result.size
-            if result.to_unsafe[j] == node_id
-              dup = true
-              break
-            end
-            j += 1
-          end
-          next if dup
-
-          result << node_id
-          break if result.size == target
-        end
-      else
-        seen = Set(String).new(initial_capacity: target)
-        idx = start_idx
-        ring_len.times do
-          node_id = nodes_ptr[idx]
-          idx += 1
-          idx = 0 if idx == ring_len
-          next if seen.includes?(node_id)
-          seen << node_id
-          result << node_id
-          break if result.size == target
-        end
+      if target == 1
+        return [nodes_ptr[start_idx]]
       end
 
-      result
+      if target <= 8
+        Array(String).build(target) do |buf|
+          buf[0] = nodes_ptr[start_idx]
+          found = 1
+          idx = start_idx + 1
+          idx = 0 if idx == ring_len
+
+          remaining = ring_len - 1
+          while remaining > 0
+            node_id = nodes_ptr[idx]
+            idx += 1
+            idx = 0 if idx == ring_len
+            remaining -= 1
+
+            dup = false
+            j = 0
+            while j < found
+              if buf[j].same?(node_id)
+                dup = true
+                break
+              end
+              j += 1
+            end
+            next if dup
+
+            buf[found] = node_id
+            found += 1
+            break if found == target
+          end
+          found
+        end
+      else
+        seen = Set(UInt64).new(initial_capacity: target)
+        Array(String).build(target) do |buf|
+          found = 0
+          idx = start_idx
+          remaining = ring_len
+          while remaining > 0
+            node_id = nodes_ptr[idx]
+            idx += 1
+            idx = 0 if idx == ring_len
+            remaining -= 1
+
+            oid = node_id.object_id
+            next if seen.includes?(oid)
+            seen << oid
+            buf[found] = node_id
+            found += 1
+            break if found == target
+          end
+          found
+        end
+      end
     end
 
     private def validate_weight(weight : Int32) : Nil
@@ -408,59 +438,172 @@ module ConsistentHash
       end
     end
 
-    private def publish_snapshot_locked : Nil
-      snap = @ring.empty? ? RingSnapshot::EMPTY : RingSnapshot.new(@ring, @nodes.size)
+    private def rebuild_from_nodes_locked : Nil
+      total = 0_i64
+      @nodes.each_value { |w| total += w.to_i64 * @vnodes.to_i64 }
+      raise ArgumentError.new("total virtual node count exceeds Int32::MAX") if total > Int32::MAX
+      snap = build_snapshot_from_nodes(@nodes, total.to_i32)
       @snapshot.set(snap, :release)
     end
 
-    private def append_vnodes_locked(node_id : String, weight : Int32) : Nil
-      vnode_count = @vnodes * weight
-      vnode_count.times do |i|
-        @ring << RingEntry.new(vnode_hash(node_id, i), node_id)
-      end
-    end
+    # Generates all virtual node hashes, counts radix buckets in the same pass,
+    # scatters into parallel slices, and insertion-sorts each tiny radix bucket.
+    private def build_snapshot_from_nodes(nodes_map : Hash(String, Int32), total : Int32) : RingSnapshot
+      return RingSnapshot::EMPTY if total == 0
 
-    # Computes the virtual node hash for `"#{node_id}\0vnode:#{index}"` using a
-    # stack buffer on the fast path to avoid per-vnode String allocations.
-    private def vnode_hash(node_id : String, index : Int32) : UInt64
-      id_len = node_id.bytesize
-      if id_len <= 220
-        buf = uninitialized StaticArray(UInt8, 256)
-        ptr = buf.to_unsafe
-        ptr.copy_from(node_id.to_unsafe, id_len)
-        pos = id_len
-        ptr[pos] = 0_u8
-        ptr[pos + 1] = 'v'.ord.to_u8
-        ptr[pos + 2] = 'n'.ord.to_u8
-        ptr[pos + 3] = 'o'.ord.to_u8
-        ptr[pos + 4] = 'd'.ord.to_u8
-        ptr[pos + 5] = 'e'.ord.to_u8
-        ptr[pos + 6] = ':'.ord.to_u8
-        pos += 7
+      radix_bits = RingSnapshot.radix_bits_for(total)
+      radix_size = 1 << radix_bits
+      radix_shift = 64 - radix_bits
 
-        if index == 0
-          ptr[pos] = '0'.ord.to_u8
-          pos += 1
-        else
-          digits = uninitialized StaticArray(UInt8, 12)
-          dlen = 0
-          n = index
-          while n > 0
-            digits[dlen] = ('0'.ord + (n % 10)).to_u8
-            n //= 10
-            dlen += 1
+      buckets = Slice(Int32).new(radix_size + 1, 0)
+      buckets_ptr = buckets.to_unsafe
+
+      raw_hashes = Pointer(UInt64).malloc(total)
+      raw_nodes = Pointer(String).malloc(total)
+      buf = uninitialized StaticArray(UInt8, 256)
+      buf_ptr = buf.to_unsafe
+
+      # Pass 1: hash all virtual nodes and count radix bucket frequencies simultaneously.
+      write_idx = 0
+      nodes_map.each do |node_id, weight|
+        vnode_count = @vnodes * weight
+        id_len = node_id.bytesize
+        if id_len <= 220
+          buf_ptr.copy_from(node_id.to_unsafe, id_len)
+          prefix_len = id_len
+          buf_ptr[prefix_len] = 0_u8
+          buf_ptr[prefix_len + 1] = 'v'.ord.to_u8
+          buf_ptr[prefix_len + 2] = 'n'.ord.to_u8
+          buf_ptr[prefix_len + 3] = 'o'.ord.to_u8
+          buf_ptr[prefix_len + 4] = 'd'.ord.to_u8
+          buf_ptr[prefix_len + 5] = 'e'.ord.to_u8
+          buf_ptr[prefix_len + 6] = ':'.ord.to_u8
+          prefix_len += 7
+
+          i = 0
+          while i < vnode_count
+            pos = prefix_len
+            if i < 10
+              buf_ptr[pos] = ('0'.ord + i).to_u8
+              pos += 1
+            elsif i < 100
+              buf_ptr[pos] = ('0'.ord + (i // 10)).to_u8
+              buf_ptr[pos + 1] = ('0'.ord + (i % 10)).to_u8
+              pos += 2
+            elsif i < 1000
+              q100 = i // 100
+              rem100 = i - q100 * 100
+              buf_ptr[pos] = ('0'.ord + q100).to_u8
+              buf_ptr[pos + 1] = ('0'.ord + (rem100 // 10)).to_u8
+              buf_ptr[pos + 2] = ('0'.ord + (rem100 % 10)).to_u8
+              pos += 3
+            else
+              digits = uninitialized StaticArray(UInt8, 12)
+              dlen = 0
+              n = i
+              while n > 0
+                digits[dlen] = ('0'.ord + (n % 10)).to_u8
+                n //= 10
+                dlen += 1
+              end
+              while dlen > 0
+                dlen -= 1
+                buf_ptr[pos] = digits[dlen]
+                pos += 1
+              end
+            end
+
+            h = ConsistentHash.murmurhash64a(Slice.new(buf_ptr, pos))
+            raw_hashes[write_idx] = h
+            raw_nodes[write_idx] = node_id
+            buckets_ptr[(h >> radix_shift).to_i32!] += 1
+            write_idx += 1
+            i += 1
           end
-          while dlen > 0
-            dlen -= 1
-            ptr[pos] = digits[dlen]
-            pos += 1
+        else
+          i = 0
+          while i < vnode_count
+            h = ConsistentHash.murmurhash64a("#{node_id}\0vnode:#{i}")
+            raw_hashes[write_idx] = h
+            raw_nodes[write_idx] = node_id
+            buckets_ptr[(h >> radix_shift).to_i32!] += 1
+            write_idx += 1
+            i += 1
           end
         end
-
-        ConsistentHash.murmurhash64a(Slice.new(ptr, pos))
-      else
-        ConsistentHash.murmurhash64a("#{node_id}\0vnode:#{index}")
       end
+
+      # Prefix sum to compute bucket start offsets and write cursors.
+      cursors = Pointer(Int32).malloc(radix_size)
+      acc = 0
+      b = 0
+      while b < radix_size
+        c = buckets_ptr[b]
+        buckets_ptr[b] = acc
+        cursors[b] = acc
+        acc += c
+        b += 1
+      end
+      buckets_ptr[radix_size] = total
+
+      # Pass 2: scatter entries into bucket-partitioned parallel slices.
+      hashes = Slice(UInt64).new(Pointer(UInt64).malloc(total), total)
+      nodes = Slice(String).new(Pointer(String).malloc(total), total)
+      hashes_ptr = hashes.to_unsafe
+      nodes_ptr = nodes.to_unsafe
+
+      i = 0
+      while i < total
+        h = raw_hashes[i]
+        b = (h >> radix_shift).to_i32!
+        dst = cursors[b]
+        cursors[b] = dst + 1
+        hashes_ptr[dst] = h
+        nodes_ptr[dst] = raw_nodes[i]
+        i += 1
+      end
+
+      # Pass 3: insertion-sort each tiny bucket in-place (avg 0.6..3.9 entries/bucket).
+      b = 0
+      while b < radix_size
+        lo = buckets_ptr[b]
+        hi = buckets_ptr[b + 1]
+        b_len = hi - lo
+        if b_len > 1
+          if b_len <= 32
+            j = lo + 1
+            while j < hi
+              kh = hashes_ptr[j]
+              kn = nodes_ptr[j]
+              k = j - 1
+              while k >= lo
+                ph = hashes_ptr[k]
+                break if ph < kh || (ph == kh && nodes_ptr[k] <= kn)
+                hashes_ptr[k + 1] = ph
+                nodes_ptr[k + 1] = nodes_ptr[k]
+                k -= 1
+              end
+              hashes_ptr[k + 1] = kh
+              nodes_ptr[k + 1] = kn
+              j += 1
+            end
+          else
+            tmp = Array(RingEntry).new(b_len) { |off| RingEntry.new(hashes_ptr[lo + off], nodes_ptr[lo + off]) }
+            tmp.sort!
+            tmp_ptr = tmp.to_unsafe
+            off = 0
+            while off < b_len
+              e = tmp_ptr[off]
+              hashes_ptr[lo + off] = e.hash
+              nodes_ptr[lo + off] = e.node_id
+              off += 1
+            end
+          end
+        end
+        b += 1
+      end
+
+      RingSnapshot.new(hashes, nodes, buckets, radix_shift, nodes_map.size)
     end
   end
 end
