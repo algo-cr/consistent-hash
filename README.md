@@ -20,7 +20,7 @@ Add the dependency to your `shard.yml`:
 dependencies:
   consistent-hash:
     github: algo-cr/consistent-hash
-    branch: main
+    version: ~> 1.0.0
 ```
 
 Run `shards install`.
