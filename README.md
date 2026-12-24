@@ -1,12 +1,12 @@
 # consistent-hash
 
-High-throughput, zero-dependency consistent hash ring for Crystal backed by **MurmurHash64A**, configurable weighted virtual nodes, lock-free immutable snapshots, and a **10-bit radix lookup index**.
+High-throughput, zero-dependency consistent hash ring for Crystal backed by **MurmurHash64A**, configurable weighted virtual nodes, lock-free immutable snapshots, and an **adaptive 10/12/14-bit radix lookup index**.
 
 ## Features
 
 - **Zero third-party dependencies** — uses only Crystal stdlib (`atomic`, `sync`).
 - **MurmurHash64A** (`ConsistentHash.murmurhash64a`) — zero-allocation 64-bit full-avalanche hashing over `String` or `Bytes`.
-- **10-bit radix index** — 1,024-bucket L1-cache-resident directory (`~4 KB`) that narrows binary search to `~ring_size / 1024` entries for near-O(1) lookups even at 1,000+ nodes.
+- **Adaptive 10/12/14-bit radix index** — scales its directory automatically (1,024 buckets for `<= 1,024` vnodes, 4,096 for `<= 8,192`, 16,384 for `> 8,192`) to narrow binary search to ~1–4 entries per bucket for near-O(1) lookups even at 1,000+ nodes.
 - **Lock-free read path** — lookups (`node_for`, `nodes_for`, `size`, `ring_size`, `empty?`) perform an atomic acquire load of an immutable snapshot; mutations synchronize via `Sync::RWLock` and publish atomically with release semantics.
 - **Weighted virtual nodes** — assign heterogeneous capacity via `add_node(id, weight: 2)` or weighted hashes (`{"node-a" => 1, "node-b" => 4}`).
 - **Distinct replica routing** — `nodes_for(key, count)` walks clockwise to return up to `count` distinct physical nodes for replication and failover.
@@ -20,6 +20,7 @@ Add the dependency to your `shard.yml`:
 dependencies:
   consistent-hash:
     github: algo-cr/consistent-hash
+    branch: main
 ```
 
 Run `shards install`.

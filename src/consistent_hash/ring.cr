@@ -3,26 +3,39 @@ require "sync"
 
 module ConsistentHash
   # High-throughput consistent hash ring with configurable virtual nodes (vnodes),
-  # optional per-node weights, lock-free immutable read snapshots, and a 10-bit
-  # radix index for cache-friendly O(1)-like lookups.
+  # optional per-node weights, lock-free immutable read snapshots, and an
+  # adaptive 10/12/14-bit radix index for cache-friendly O(1)-like lookups.
   #
   # Reads (`node_for`, `nodes_for`, `size`, `ring_size`, `empty?`) are completely
   # lock-free via atomic acquire loads of an immutable snapshot. Topology updates
   # (`add_node`, `add_nodes`, `remove_node`, `rebuild`, `set_nodes`, `clear`) are
   # serialized with `Sync::RWLock` and publish a new snapshot with release semantics.
+  #
+  # ```
+  # ring = ConsistentHash::Ring.new(["node-0", "node-1", "node-2"], vnodes: 128)
+  # ring.node_for("user:42:session")     # => "node-1"
+  # ring.nodes_for("user:42:session", 2) # => ["node-1", "node-2"]
+  # ring.add_node("node-heavy", weight: 4)
+  # ```
   class Ring
+    # Default number of virtual nodes per unit of physical node weight.
     DEFAULT_VNODES = 64
 
     # Single virtual-node entry on the sorted 64-bit hash ring.
     struct RingEntry
       include Comparable(RingEntry)
 
+      # 64-bit ring position for this virtual node.
       getter hash : UInt64
+
+      # Identifier of the physical node owning this virtual node.
       getter node_id : String
 
+      # Creates a new ring entry at *hash* for *node_id*.
       def initialize(@hash : UInt64, @node_id : String)
       end
 
+      # Compares entries by `hash`, breaking ties lexicographically by `node_id`.
       def <=>(other : RingEntry) : Int32
         cmp = @hash <=> other.hash
         return cmp unless cmp == 0
@@ -338,7 +351,7 @@ module ConsistentHash
     end
 
     # Returns the primary responsible node for an arbitrary key, or `nil` if empty.
-    # Lock-free read path backed by the 10-bit radix index.
+    # Lock-free read path backed by the adaptive 10/12/14-bit radix index.
     @[AlwaysInline]
     def node_for(key : String | Bytes) : String?
       node_for_hash(ConsistentHash.murmurhash64a(key))

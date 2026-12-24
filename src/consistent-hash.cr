@@ -1,6 +1,17 @@
 require "./consistent_hash/ring"
 
+# High-throughput, zero-dependency consistent hash ring and MurmurHash64A
+# implementation for Crystal.
+#
+# ```
+# require "consistent-hash"
+#
+# ring = ConsistentHash::Ring.new(["node-0", "node-1", "node-2"], vnodes: 128)
+# owner = ring.node_for("user:42:session")
+# replicas = ring.nodes_for("user:42:session", 3)
+# ```
 module ConsistentHash
+  # Current shard version.
   VERSION = "0.1.0"
 
   # Default 64-bit seed used by `murmurhash64a` when no explicit seed is supplied.
@@ -28,6 +39,11 @@ module ConsistentHash
   #
   # Provides full-avalanche 64-bit mixing so sequential keys (such as `node-0`,
   # `node-1`, `node-2`, ...) distribute uniformly across the hash space.
+  #
+  # ```
+  # digest = ConsistentHash.murmurhash64a("my-key".to_slice)
+  # seeded = ConsistentHash.murmurhash64a("my-key".to_slice, seed: 0_u64)
+  # ```
   @[AlwaysInline]
   def self.murmurhash64a(bytes : Bytes, seed : UInt64 = DEFAULT_SEED) : UInt64
     len = bytes.size
