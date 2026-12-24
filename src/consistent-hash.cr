@@ -12,7 +12,7 @@ require "./consistent_hash/ring"
 # ```
 module ConsistentHash
   # Current shard version.
-  VERSION = "0.1.0"
+  VERSION = "1.0.0"
 
   # Default 64-bit seed used by `murmurhash64a` when no explicit seed is supplied.
   DEFAULT_SEED = 0x84222325cbf29ce4_u64

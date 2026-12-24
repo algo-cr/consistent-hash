@@ -1,6 +1,5 @@
 name: consistent-hash
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -8,6 +7,10 @@ description: |
   High-throughput, zero-dependency consistent hash ring for Crystal using
   MurmurHash64A, weighted virtual nodes, lock-free immutable snapshots,
   and an adaptive 10/12/14-bit radix lookup index.
+
+homepage: https://github.com/algo-cr/consistent-hash
+repository: https://github.com/algo-cr/consistent-hash
+documentation: https://algo-cr.github.io/consistent-hash
 
 crystal: '>= 1.22.0'
 license: MIT
